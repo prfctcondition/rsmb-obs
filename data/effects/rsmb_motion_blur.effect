@@ -1,0 +1,647 @@
+uniform float4x4 ViewProj;
+
+uniform texture2d curr_image;
+uniform texture2d prev_image;
+uniform texture2d curr_luma_image;
+uniform texture2d prev_luma_image;
+uniform texture2d curr_luma8_image;
+uniform texture2d prev_luma8_image;
+uniform texture2d vel_coarse_image;
+uniform texture2d vel_image;
+uniform texture2d vel_dilated_image;
+uniform texture2d blur_tmp_image;
+
+uniform float2 texel_size;
+uniform float2 quarter_texel_size;
+uniform float2 eighth_texel_size;
+uniform float2 resolution;
+
+uniform float blur_amount;
+uniform int   samples;
+uniform float hud_threshold;
+uniform float max_velocity;
+uniform float edge_sharpness;
+
+sampler_state linear_clamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv  = v_in.uv;
+	return v_out;
+}
+
+float RGBToLuma(float3 rgb)
+{
+	return dot(rgb, float3(0.299, 0.587, 0.114));
+}
+
+/* Fast gamma-2.0 linear light conversion (1 mul / 1 sqrt instead of 3 pow calls) */
+float3 SRGBToLinear(float3 c)
+{
+	float3 s = max(c, float3(0.0, 0.0, 0.0));
+	return s * s;
+}
+
+float3 LinearToSRGB(float3 c)
+{
+	return sqrt(max(c, float3(0.0, 0.0, 0.0)));
+}
+
+/* ============================================================================
+ * Pass 0a: Box-Filtered 4x4 -> 1/4 Resolution Luma
+ * ============================================================================ */
+float4 PSDownsampleLuma4(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float2 t = texel_size;
+
+	float l = 0.0;
+	l += RGBToLuma(curr_image.Sample(linear_clamp, uv + float2(-t.x, -t.y)).rgb);
+	l += RGBToLuma(curr_image.Sample(linear_clamp, uv + float2( t.x, -t.y)).rgb);
+	l += RGBToLuma(curr_image.Sample(linear_clamp, uv + float2(-t.x,  t.y)).rgb);
+	l += RGBToLuma(curr_image.Sample(linear_clamp, uv + float2( t.x,  t.y)).rgb);
+
+	return float4(l * 0.25, 0.0, 0.0, 1.0);
+}
+
+/* ============================================================================
+ * Pass 0b: Box-Filtered 2x2 -> 1/8 Resolution Luma
+ * ============================================================================ */
+float4 PSDownsampleLuma8(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float2 h = quarter_texel_size * 0.5;
+
+	float l = 0.0;
+	l += curr_luma_image.Sample(linear_clamp, uv + float2(-h.x, -h.y)).r;
+	l += curr_luma_image.Sample(linear_clamp, uv + float2( h.x, -h.y)).r;
+	l += curr_luma_image.Sample(linear_clamp, uv + float2(-h.x,  h.y)).r;
+	l += curr_luma_image.Sample(linear_clamp, uv + float2( h.x,  h.y)).r;
+
+	return float4(l * 0.25, 0.0, 0.0, 1.0);
+}
+
+float ComputePatchSAD8(
+	float2 cand_uv,
+	float c00, float c10, float c20,
+	float c01, float c11, float c21,
+	float c02, float c12, float c22)
+{
+	float2 e = eighth_texel_size;
+	float sad = 0.0;
+	sad += abs(c00 - prev_luma8_image.Sample(linear_clamp, cand_uv + float2(-e.x, -e.y)).r);
+	sad += abs(c10 - prev_luma8_image.Sample(linear_clamp, cand_uv + float2( 0.0, -e.y)).r);
+	sad += abs(c20 - prev_luma8_image.Sample(linear_clamp, cand_uv + float2( e.x, -e.y)).r);
+	sad += abs(c01 - prev_luma8_image.Sample(linear_clamp, cand_uv + float2(-e.x,  0.0)).r);
+	sad += abs(c11 - prev_luma8_image.Sample(linear_clamp, cand_uv).r);
+	sad += abs(c21 - prev_luma8_image.Sample(linear_clamp, cand_uv + float2( e.x,  0.0)).r);
+	sad += abs(c02 - prev_luma8_image.Sample(linear_clamp, cand_uv + float2(-e.x,  e.y)).r);
+	sad += abs(c12 - prev_luma8_image.Sample(linear_clamp, cand_uv + float2( 0.0,  e.y)).r);
+	sad += abs(c22 - prev_luma8_image.Sample(linear_clamp, cand_uv + float2( e.x,  e.y)).r);
+	return sad;
+}
+
+/* ============================================================================
+ * Pass 1a: Coarse Optical Flow at 1/8 Resolution (+/-5 texels = +/-40 px)
+ * ============================================================================ */
+float4 PSMotionCoarse(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float2 e = eighth_texel_size;
+
+	float c00 = curr_luma8_image.Sample(linear_clamp, uv + float2(-e.x, -e.y)).r;
+	float c10 = curr_luma8_image.Sample(linear_clamp, uv + float2( 0.0, -e.y)).r;
+	float c20 = curr_luma8_image.Sample(linear_clamp, uv + float2( e.x, -e.y)).r;
+	float c01 = curr_luma8_image.Sample(linear_clamp, uv + float2(-e.x,  0.0)).r;
+	float c11 = curr_luma8_image.Sample(linear_clamp, uv).r;
+	float c21 = curr_luma8_image.Sample(linear_clamp, uv + float2( e.x,  0.0)).r;
+	float c02 = curr_luma8_image.Sample(linear_clamp, uv + float2(-e.x,  e.y)).r;
+	float c12 = curr_luma8_image.Sample(linear_clamp, uv + float2( 0.0,  e.y)).r;
+	float c22 = curr_luma8_image.Sample(linear_clamp, uv + float2( e.x,  e.y)).r;
+
+	float l_min = min(min(min(c00, c10), min(c20, c01)), min(min(c11, c21), min(min(c02, c12), c22)));
+	float l_max = max(max(max(c00, c10), max(c20, c01)), max(max(c11, c21), max(max(c02, c12), c22)));
+	float patch_range = l_max - l_min;
+
+	float flat_factor = smoothstep(0.05, 0.015, patch_range);
+	float zero_bias = 0.008 + flat_factor * 0.015;
+	float dist_bias = 0.0012 + flat_factor * 0.004;
+
+	float zero_sad = ComputePatchSAD8(uv, c00, c10, c20, c01, c11, c21, c02, c12, c22);
+	float best_sad = zero_sad;
+	float2 best_offset = float2(0.0, 0.0);
+
+	for (int cy = -4; cy <= 4; cy += 2) {
+		for (int cx = -4; cx <= 4; cx += 2) {
+			if (cx == 0 && cy == 0)
+				continue;
+
+			float2 cand = float2((float)cx, (float)cy);
+			float sad = zero_bias + dist_bias * (abs(cand.x) + abs(cand.y)) +
+				    ComputePatchSAD8(uv + cand * e, c00, c10, c20, c01, c11, c21, c02, c12, c22);
+
+			if (sad < best_sad) {
+				best_sad = sad;
+				best_offset = cand;
+			}
+		}
+	}
+
+	float2 coarse_center = best_offset;
+	for (int fy = -1; fy <= 1; fy++) {
+		for (int fx = -1; fx <= 1; fx++) {
+			if (fx == 0 && fy == 0)
+				continue;
+
+			float2 cand = clamp(coarse_center + float2((float)fx, (float)fy),
+					    float2(-5.0, -5.0), float2(5.0, 5.0));
+			float penalty = (abs(cand.x) < 0.5 && abs(cand.y) < 0.5)
+				? 0.0
+				: (zero_bias + dist_bias * (abs(cand.x) + abs(cand.y)));
+
+			float sad = penalty + ComputePatchSAD8(
+				uv + cand * e, c00, c10, c20, c01, c11, c21, c02, c12, c22);
+
+			if (sad < best_sad) {
+				best_sad = sad;
+				best_offset = cand;
+			}
+		}
+	}
+
+	float dist_mag = length(best_offset);
+	float min_imp = max(0.012, zero_sad * 0.12) + 0.0015 * dist_mag;
+	if (zero_sad - best_sad < min_imp) {
+		best_offset = float2(0.0, 0.0);
+	}
+
+	float2 velocity = -best_offset * e;
+	return float4(velocity.x, velocity.y, 0.0, 1.0);
+}
+
+float ComputePatchSAD4(
+	float2 cand_uv,
+	float c00, float c10, float c20,
+	float c01, float c11, float c21,
+	float c02, float c12, float c22)
+{
+	float2 q = quarter_texel_size;
+	float sad = 0.0;
+	sad += abs(c00 - prev_luma_image.Sample(linear_clamp, cand_uv + float2(-q.x, -q.y)).r);
+	sad += abs(c10 - prev_luma_image.Sample(linear_clamp, cand_uv + float2( 0.0, -q.y)).r);
+	sad += abs(c20 - prev_luma_image.Sample(linear_clamp, cand_uv + float2( q.x, -q.y)).r);
+	sad += abs(c01 - prev_luma_image.Sample(linear_clamp, cand_uv + float2(-q.x,  0.0)).r);
+	sad += abs(c11 - prev_luma_image.Sample(linear_clamp, cand_uv).r);
+	sad += abs(c21 - prev_luma_image.Sample(linear_clamp, cand_uv + float2( q.x,  0.0)).r);
+	sad += abs(c02 - prev_luma_image.Sample(linear_clamp, cand_uv + float2(-q.x,  q.y)).r);
+	sad += abs(c12 - prev_luma_image.Sample(linear_clamp, cand_uv + float2( 0.0,  q.y)).r);
+	sad += abs(c22 - prev_luma_image.Sample(linear_clamp, cand_uv + float2( q.x,  q.y)).r);
+	return sad;
+}
+
+/* ============================================================================
+ * Pass 1b: 1/4-Res Local Refinement + Parabolic Sub-Pixel Interpolation
+ * ============================================================================ */
+float4 PSMotionRefine(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float2 q = quarter_texel_size;
+
+	float c00 = curr_luma_image.Sample(linear_clamp, uv + float2(-q.x, -q.y)).r;
+	float c10 = curr_luma_image.Sample(linear_clamp, uv + float2( 0.0, -q.y)).r;
+	float c20 = curr_luma_image.Sample(linear_clamp, uv + float2( q.x, -q.y)).r;
+	float c01 = curr_luma_image.Sample(linear_clamp, uv + float2(-q.x,  0.0)).r;
+	float c11 = curr_luma_image.Sample(linear_clamp, uv).r;
+	float c21 = curr_luma_image.Sample(linear_clamp, uv + float2( q.x,  0.0)).r;
+	float c02 = curr_luma_image.Sample(linear_clamp, uv + float2(-q.x,  q.y)).r;
+	float c12 = curr_luma_image.Sample(linear_clamp, uv + float2( 0.0,  q.y)).r;
+	float c22 = curr_luma_image.Sample(linear_clamp, uv + float2( q.x,  q.y)).r;
+
+	float l_min = min(min(min(c00, c10), min(c20, c01)), min(min(c11, c21), min(min(c02, c12), c22)));
+	float l_max = max(max(max(c00, c10), max(c20, c01)), max(max(c11, c21), max(max(c02, c12), c22)));
+	float patch_range = l_max - l_min;
+
+	float flat_factor = smoothstep(0.04, 0.012, patch_range);
+	float zero_bias = 0.006 + flat_factor * 0.012;
+	float dist_bias = 0.0005 + flat_factor * 0.002;
+
+	float zero_sad = ComputePatchSAD4(uv, c00, c10, c20, c01, c11, c21, c02, c12, c22);
+
+	float2 vc = vel_coarse_image.Sample(linear_clamp, uv).xy;
+	float2 seed = clamp(round(-vc / q), float2(-10.0, -10.0), float2(10.0, 10.0));
+	float seed_penalty = (abs(seed.x) < 0.5 && abs(seed.y) < 0.5)
+		? 0.0
+		: (zero_bias + dist_bias * (abs(seed.x) + abs(seed.y)));
+	float seed_sad = seed_penalty + ComputePatchSAD4(
+		uv + seed * q, c00, c10, c20, c01, c11, c21, c02, c12, c22);
+
+	if (zero_sad <= seed_sad) {
+		seed = float2(0.0, 0.0);
+		seed_sad = zero_sad;
+	}
+
+	float best_sad = seed_sad;
+	float2 best_offset = seed;
+
+	for (int ry = -2; ry <= 2; ry++) {
+		for (int rx = -2; rx <= 2; rx++) {
+			if (rx == 0 && ry == 0)
+				continue;
+
+			float2 cand = clamp(seed + float2((float)rx, (float)ry),
+					    float2(-10.0, -10.0), float2(10.0, 10.0));
+			float penalty = (abs(cand.x) < 0.5 && abs(cand.y) < 0.5)
+				? 0.0
+				: (zero_bias + dist_bias * (abs(cand.x) + abs(cand.y)));
+
+			float sad = penalty + ComputePatchSAD4(
+				uv + cand * q, c00, c10, c20, c01, c11, c21, c02, c12, c22);
+
+			if (sad < best_sad) {
+				best_sad = sad;
+				best_offset = cand;
+			}
+		}
+	}
+
+	float dist_mag = length(best_offset);
+	float min_imp = max(0.010, zero_sad * 0.10) + 0.0010 * dist_mag;
+	if (patch_range < 0.025)
+		min_imp += 0.012;
+
+	if (zero_sad - best_sad < min_imp) {
+		return float4(0.0, 0.0, 0.0, 1.0);
+	}
+
+	float sad_xm = ComputePatchSAD4(uv + (best_offset + float2(-1.0,  0.0)) * q, c00, c10, c20, c01, c11, c21, c02, c12, c22);
+	float sad_xp = ComputePatchSAD4(uv + (best_offset + float2( 1.0,  0.0)) * q, c00, c10, c20, c01, c11, c21, c02, c12, c22);
+	float sad_ym = ComputePatchSAD4(uv + (best_offset + float2( 0.0, -1.0)) * q, c00, c10, c20, c01, c11, c21, c02, c12, c22);
+	float sad_yp = ComputePatchSAD4(uv + (best_offset + float2( 0.0,  1.0)) * q, c00, c10, c20, c01, c11, c21, c02, c12, c22);
+
+	float denom_x = sad_xm - 2.0 * best_sad + sad_xp;
+	float denom_y = sad_ym - 2.0 * best_sad + sad_yp;
+
+	float sub_x = (denom_x > 1e-5) ? clamp(0.5 * (sad_xm - sad_xp) / denom_x, -0.5, 0.5) : 0.0;
+	float sub_y = (denom_y > 1e-5) ? clamp(0.5 * (sad_ym - sad_yp) / denom_y, -0.5, 0.5) : 0.0;
+
+	float2 refined_offset = best_offset + float2(sub_x, sub_y);
+	float2 velocity = -refined_offset * q;
+	return float4(velocity.x, velocity.y, 0.0, 1.0);
+}
+
+/* ============================================================================
+ * Pass 2a: 3x3 Vector Medoid + Agreement-Weighted Smooth (1/4 Res)
+ * ============================================================================ */
+float4 PSVelocitySmooth(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float2 q = quarter_texel_size;
+
+	float2 v[9];
+	float gw[9];
+
+	v[0] = vel_image.Sample(linear_clamp, uv + float2(-q.x, -q.y)).xy; gw[0] = 1.0;
+	v[1] = vel_image.Sample(linear_clamp, uv + float2( 0.0, -q.y)).xy; gw[1] = 2.0;
+	v[2] = vel_image.Sample(linear_clamp, uv + float2( q.x, -q.y)).xy; gw[2] = 1.0;
+
+	v[3] = vel_image.Sample(linear_clamp, uv + float2(-q.x,  0.0)).xy; gw[3] = 2.0;
+	v[4] = vel_image.Sample(linear_clamp, uv).xy;                      gw[4] = 4.0;
+	v[5] = vel_image.Sample(linear_clamp, uv + float2( q.x,  0.0)).xy; gw[5] = 2.0;
+
+	v[6] = vel_image.Sample(linear_clamp, uv + float2(-q.x,  q.y)).xy; gw[6] = 1.0;
+	v[7] = vel_image.Sample(linear_clamp, uv + float2( 0.0,  q.y)).xy; gw[7] = 2.0;
+	v[8] = vel_image.Sample(linear_clamp, uv + float2( q.x,  q.y)).xy; gw[8] = 1.0;
+
+	float best_sum = 1e9;
+	float2 medoid = v[4];
+	for (int i = 0; i < 9; i++) {
+		float sum_d = 0.0;
+		for (int j = 0; j < 9; j++) {
+			sum_d += length(v[i] - v[j]);
+		}
+		if (sum_d < best_sum) {
+			best_sum = sum_d;
+			medoid = v[i];
+		}
+	}
+
+	float2 v_sum = float2(0.0, 0.0);
+	float w_sum = 0.0;
+	for (int k = 0; k < 9; k++) {
+		float2 diff_px = (v[k] - medoid) * resolution;
+		float agree = exp(-dot(diff_px, diff_px) * 0.025);
+		float w = gw[k] * agree;
+		v_sum += v[k] * w;
+		w_sum += w;
+	}
+
+	float2 smoothed = v_sum / max(w_sum, 1e-5);
+	return float4(smoothed.x, smoothed.y, 0.0, 1.0);
+}
+
+/* ============================================================================
+ * Pass 2b: 5x5 Neighbor-Max Velocity Dilation (1/4 Res, +/-8 px wake halo)
+ * ============================================================================ */
+float4 PSVelocityDilate(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float2 q = quarter_texel_size;
+
+	float2 max_vel = vel_image.Sample(linear_clamp, uv).xy;
+	float max_len2 = dot(max_vel, max_vel);
+
+	for (int y = -2; y <= 2; y++) {
+		for (int x = -2; x <= 2; x++) {
+			if (x == 0 && y == 0)
+				continue;
+			float2 sv = vel_image.Sample(
+				linear_clamp, uv + float2((float)x * q.x, (float)y * q.y)).xy;
+			float sl2 = dot(sv, sv);
+			if (sl2 > max_len2) {
+				max_len2 = sl2;
+				max_vel = sv;
+			}
+		}
+	}
+
+	return float4(max_vel.x, max_vel.y, 0.0, 1.0);
+}
+
+/* Shared helper: Static HUD mask & clamped velocities */
+float ComputeHudMask(float2 uv, float3 center_rgb)
+{
+	if (hud_threshold <= 0.0001)
+		return 1.0;
+
+	float3 prev_c = prev_image.Sample(linear_clamp, uv).rgb;
+	float max_diff = length(center_rgb - prev_c);
+
+	float2 guard_step = texel_size * 2.5;
+	max_diff = max(max_diff, length(curr_image.Sample(linear_clamp, uv + float2( guard_step.x, 0.0)).rgb -
+	                                prev_image.Sample(linear_clamp, uv + float2( guard_step.x, 0.0)).rgb));
+	max_diff = max(max_diff, length(curr_image.Sample(linear_clamp, uv + float2(-guard_step.x, 0.0)).rgb -
+	                                prev_image.Sample(linear_clamp, uv + float2(-guard_step.x, 0.0)).rgb));
+	max_diff = max(max_diff, length(curr_image.Sample(linear_clamp, uv + float2(0.0,  guard_step.y)).rgb -
+	                                prev_image.Sample(linear_clamp, uv + float2(0.0,  guard_step.y)).rgb));
+	max_diff = max(max_diff, length(curr_image.Sample(linear_clamp, uv + float2(0.0, -guard_step.y)).rgb -
+	                                prev_image.Sample(linear_clamp, uv + float2(0.0, -guard_step.y)).rgb));
+
+	return smoothstep(hud_threshold * 0.5, hud_threshold * 1.5, max_diff);
+}
+
+float2 ClampVel1080p(float2 vel, float res_scale)
+{
+	float2 v1080 = vel * resolution * res_scale;
+	float spd = length(v1080);
+	if (spd > max_velocity && spd > 0.0001) {
+		vel *= (max_velocity / spd);
+	}
+	return vel;
+}
+
+/* ============================================================================
+ * Debug Pass: Visualize Motion Vectors + Trailing Wake
+ * ============================================================================ */
+float4 PSMotionDebug(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float4 center = curr_image.Sample(linear_clamp, uv);
+	float hud_mask = ComputeHudMask(uv, center.rgb);
+
+	float res_scale = 1080.0 / max(resolution.y, 1.0);
+	float2 vel = ClampVel1080p(vel_image.Sample(linear_clamp, uv).xy * hud_mask, res_scale);
+	float2 dvel = ClampVel1080p(vel_dilated_image.Sample(linear_clamp, uv).xy * hud_mask, res_scale);
+
+	float2 active_vel = (length(vel * resolution * res_scale) >= 1.0) ? vel : dvel * 0.7;
+	float2 vel_1080p = active_vel * resolution * res_scale;
+	float speed_1080p = length(vel_1080p);
+
+	if (speed_1080p < 0.75) {
+		return float4(center.rgb * 0.25, center.a);
+	}
+	float mag = saturate(speed_1080p / max(max_velocity, 1.0));
+	float2 dir = vel_1080p / speed_1080p;
+	float3 vec_color = float3(0.5 + 0.5 * dir.x, 0.5 + 0.5 * dir.y, 0.35) * mag;
+	float3 debug_rgb = lerp(center.rgb * 0.25, vec_color, saturate(mag * 2.5));
+	return float4(debug_rgb, center.a);
+}
+
+/* ============================================================================
+ * Pass 3A: Linear-Light Trailing Shutter + Velocity Wake -> GS_RGBA16F
+ * Alpha channel stores hud_mask so Pass 3B avoids redundant HUD sampling.
+ * ============================================================================ */
+float4 PSMotionBlurPass1(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float4 center = curr_image.Sample(linear_clamp, uv);
+	float3 center_lin = SRGBToLinear(center.rgb);
+
+	float res_scale = 1080.0 / max(resolution.y, 1.0);
+	float2 raw_vel = vel_image.Sample(linear_clamp, uv).xy;
+	float2 raw_dvel = vel_dilated_image.Sample(linear_clamp, uv).xy;
+
+	/* Early velocity exit before expensive 10-tap HUD guard on stationary pixels */
+	float raw_center_spd = length(raw_vel * resolution * res_scale);
+	float raw_dilated_spd = length(raw_dvel * resolution * res_scale);
+	if (blur_amount <= 0.0001 || (raw_center_spd < 0.5 && raw_dilated_spd < 0.5)) {
+		return float4(center_lin, 0.0);
+	}
+
+	float hud_mask = ComputeHudMask(uv, center.rgb);
+	if (hud_mask <= 0.001) {
+		return float4(center_lin, 0.0);
+	}
+
+	float2 vel = ClampVel1080p(raw_vel * hud_mask, res_scale);
+	float2 dvel = ClampVel1080p(raw_dvel * hud_mask, res_scale);
+
+	float center_speed = length(vel * resolution * res_scale);
+	float wake_blend = 1.0 - smoothstep(0.5, 3.5, center_speed);
+	float2 active_vel = (center_speed >= 1.5) ? vel : dvel;
+	float active_speed = length(active_vel * resolution * res_scale);
+
+	if (active_speed < 0.5) {
+		return float4(center_lin, 0.0);
+	}
+
+	int tap_count = min(max(samples, 4), 24);
+	float2 blur_span = active_vel * blur_amount;
+	float2 uv_min = texel_size * 0.5;
+	float2 uv_max = 1.0 - uv_min;
+
+	float3 accum = center_lin;
+	float total_weight = 1.0;
+	float edge_strength = edge_sharpness * 0.05;
+	float2 active_vel_1080p = active_vel * resolution * res_scale;
+
+	for (int i = 0; i < 24; i++) {
+		if (i >= tap_count)
+			break;
+
+		float t_norm = (float)i / (float)(tap_count - 1);
+		float t = t_norm - 0.60;
+		float shutter_w = 0.55 + 0.45 * cos((t_norm - 0.5) * 3.14159265);
+
+		float2 sample_uv = clamp(uv + blur_span * t, uv_min, uv_max);
+		float3 sample_srgb = curr_image.Sample(linear_clamp, sample_uv).rgb;
+		float2 sample_vel = vel_image.Sample(linear_clamp, sample_uv).xy;
+		float2 sample_vel_1080p = sample_vel * resolution * res_scale;
+		float sample_speed = length(sample_vel_1080p);
+
+		float3 sample_lin = SRGBToLinear(sample_srgb);
+		float moving_factor = smoothstep(0.75, 3.0, sample_speed);
+		float3 wake_sample = lerp(center_lin, sample_lin, moving_factor);
+
+		float vel_diff = length(sample_vel_1080p - active_vel_1080p);
+		float vel_mismatch = saturate(vel_diff / max(active_speed, 4.0));
+		float color_dist = distance(sample_srgb, center.rgb);
+		float edge_w = exp(-color_dist * vel_mismatch * edge_strength * 3.0);
+
+		float3 chosen_lin = lerp(sample_lin, wake_sample, wake_blend);
+		float weight = shutter_w * lerp(edge_w, 1.0, wake_blend);
+
+		accum += chosen_lin * weight;
+		total_weight += weight;
+	}
+
+	return float4(accum / max(total_weight, 1e-5), hud_mask);
+}
+
+/* ============================================================================
+ * Pass 3B: 9-Tap Sub-Step Convolution + Linear -> sRGB (Step-Free Smoothness)
+ * Reuses hud_mask packed in blur_tmp_image.a from Pass 3A.
+ * ============================================================================ */
+float4 PSMotionBlurPass2(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float4 center = curr_image.Sample(linear_clamp, uv);
+	float hud_mask = blur_tmp_image.Sample(linear_clamp, uv).a;
+
+	if (blur_amount <= 0.0001 || hud_mask <= 0.001) {
+		return center;
+	}
+
+	float res_scale = 1080.0 / max(resolution.y, 1.0);
+	float2 vel = ClampVel1080p(vel_image.Sample(linear_clamp, uv).xy * hud_mask, res_scale);
+	float2 dvel = ClampVel1080p(vel_dilated_image.Sample(linear_clamp, uv).xy * hud_mask, res_scale);
+
+	float center_speed = length(vel * resolution * res_scale);
+	float dilated_speed = length(dvel * resolution * res_scale);
+	float2 active_vel = (center_speed >= 1.5) ? vel : dvel;
+	float active_speed = (center_speed >= 1.5) ? center_speed : dilated_speed;
+
+	if (active_speed < 0.5) {
+		return center;
+	}
+
+	int tap_count = min(max(samples, 4), 24);
+	float2 sub_step = (active_vel * blur_amount) / (float)(tap_count - 1);
+	float2 uv_min = texel_size * 0.5;
+	float2 uv_max = 1.0 - uv_min;
+
+	float3 accum = float3(0.0, 0.0, 0.0);
+	float w_sum = 0.0;
+
+	for (int m = -4; m <= 4; m++) {
+		float w = 5.0 - abs((float)m);
+		float t_sub = (float)m * 0.14;
+		float2 suv = clamp(uv + sub_step * t_sub, uv_min, uv_max);
+		accum += blur_tmp_image.Sample(linear_clamp, suv).rgb * w;
+		w_sum += w;
+	}
+
+	float3 final_linear = accum / max(w_sum, 1e-5);
+	return float4(LinearToSRGB(final_linear), center.a);
+}
+
+technique TechDownsampleLuma4
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSDownsampleLuma4(v_in);
+	}
+}
+
+technique TechDownsampleLuma8
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSDownsampleLuma8(v_in);
+	}
+}
+
+technique TechMotionCoarse
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSMotionCoarse(v_in);
+	}
+}
+
+technique TechMotionRefine
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSMotionRefine(v_in);
+	}
+}
+
+technique TechVelocitySmooth
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSVelocitySmooth(v_in);
+	}
+}
+
+technique TechVelocityDilate
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSVelocityDilate(v_in);
+	}
+}
+
+technique TechMotionDebug
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSMotionDebug(v_in);
+	}
+}
+
+technique TechMotionBlurPass1
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSMotionBlurPass1(v_in);
+	}
+}
+
+technique TechMotionBlurPass2
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSMotionBlurPass2(v_in);
+	}
+}
