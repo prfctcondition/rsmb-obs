@@ -61,7 +61,24 @@ Upstream Source (W x H)
 
 ## Installation (Windows)
 
-Copy the built plugin package into OBS Studio's system plugin folder (no admin required):
+### From Release (Recommended)
+
+1. Download `rsmb-obs-v1.0.0-windows-x64.zip` from [Releases](https://github.com/prfctcondition/rsmb-obs/releases/latest).
+2. Extract the `rsmb-obs` folder into:
+   ```text
+   C:\ProgramData\obs-studio\plugins\
+   ```
+   Resulting layout:
+   ```text
+   C:\ProgramData\obs-studio\plugins\rsmb-obs\
+   ├── bin\64bit\rsmb-obs.dll
+   └── data\
+       ├── effects\rsmb_motion_blur.effect
+       └── locale\en-US.ini
+   ```
+   *(For portable OBS installs, copy `bin\64bit\rsmb-obs.dll` to `<OBS>\obs-plugins\64bit\` and `data\*` to `<OBS>\data\obs-plugins\rsmb-obs\`.)*
+
+### From Source Build (`build\package`)
 
 ```powershell
 New-Item -ItemType Directory -Force "C:\ProgramData\obs-studio\plugins\rsmb-obs\bin\64bit", "C:\ProgramData\obs-studio\plugins\rsmb-obs\data" | Out-Null
