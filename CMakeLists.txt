@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22...3.28)
 
-project(rsmb-obs VERSION 1.0.0 LANGUAGES C)
+project(rsmb-obs VERSION 1.0.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)

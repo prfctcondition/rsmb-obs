@@ -59,32 +59,28 @@ Upstream Source (W x H)
 
 ---
 
-## Installation (Windows)
+## Installation (Windows, OBS 29–32+)
 
 ### From Release (Recommended)
 
-1. Download `rsmb-obs-v1.0.0-windows-x64.zip` from [Releases](https://github.com/prfctcondition/rsmb-obs/releases/latest).
-2. Extract the `rsmb-obs` folder into:
+1. Download `rsmb-obs-v1.0.1-windows-x64.zip` from [Releases](https://github.com/prfctcondition/rsmb-obs/releases/latest).
+2. Extract both `obs-plugins` and `data` folders into your OBS Studio root directory:
    ```text
-   C:\ProgramData\obs-studio\plugins\
+   C:\Program Files\obs-studio\
    ```
-   Resulting layout:
+   Resulting files:
    ```text
-   C:\ProgramData\obs-studio\plugins\rsmb-obs\
-   ├── bin\64bit\rsmb-obs.dll
-   └── data\
+   C:\Program Files\obs-studio\
+   ├── obs-plugins\64bit\rsmb-obs.dll
+   └── data\obs-plugins\rsmb-obs\
        ├── effects\rsmb_motion_blur.effect
        └── locale\en-US.ini
    ```
-   *(For portable OBS installs, copy `bin\64bit\rsmb-obs.dll` to `<OBS>\obs-plugins\64bit\` and `data\*` to `<OBS>\data\obs-plugins\rsmb-obs\`.)*
+   *(If you don't want to write to `Program Files`, you can alternatively place `rsmb-obs.dll` in `C:\ProgramData\obs-studio\plugins\rsmb-obs\bin\64bit\` and `effects\` + `locale\` in `C:\ProgramData\obs-studio\plugins\rsmb-obs\data\`.)*
 
 ### From Source Build (`build\package`)
 
-```powershell
-New-Item -ItemType Directory -Force "C:\ProgramData\obs-studio\plugins\rsmb-obs\bin\64bit", "C:\ProgramData\obs-studio\plugins\rsmb-obs\data" | Out-Null
-Copy-Item "build\package\obs-plugins\64bit\rsmb-obs.dll" "C:\ProgramData\obs-studio\plugins\rsmb-obs\bin\64bit\" -Force
-Copy-Item "build\package\data\obs-plugins\rsmb-obs\*" "C:\ProgramData\obs-studio\plugins\rsmb-obs\data\" -Recurse -Force
-```
+Copy the contents of `build\package\` (`obs-plugins` and `data`) into `C:\Program Files\obs-studio\`.
 
 Restart OBS Studio, right-click a source → **Filters** → **Effect Filters** → **+** → **RSMB Motion Blur**.
 
